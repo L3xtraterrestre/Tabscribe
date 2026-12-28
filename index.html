@@ -7,7 +7,7 @@
 :root{box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}*{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--ink);font:16px system-ui,sans-serif}main,#res{display:grid;gap:12px}main{max-width:620px;margin:auto;padding:16px}
 [hidden]{display:none!important}h1{margin:0;font-family:Georgia,serif}
-label{display:grid;gap:4px;font-size:.95rem}small.hint{color:var(--muted);font-size:.82rem}
+label{display:grid;gap:4px;font-size:.95rem}
 input,select,button{font:inherit;color:inherit;min-height:48px;max-width:100%;min-width:0}
 input[type=file],select{width:100%;padding:10px;background:var(--paper);border:1px solid var(--line);border-radius:6px}
 button{border:0;border-radius:6px;background:var(--ink);color:var(--bg);font-weight:600;cursor:pointer}button.on{background:var(--hot);color:var(--on)}
@@ -38,6 +38,21 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0}
     </select>
   </label>
 </div>
+<div class="row">
+  <label>Fusion temporelle
+    <select id="quant" aria-label="Fusion temporelle">
+      <option value="0.045">Fine (45 ms)</option>
+      <option value="0.105" selected>Boucle / Motif (105 ms)</option>
+      <option value="0.16">Large (160 ms)</option>
+    </select>
+  </label>
+  <label>Déduplication
+    <select id="dedup" aria-label="Déduplication">
+      <option value="1" selected>Activée (compact)</option>
+      <option value="0">Désactivée (brut)</option>
+    </select>
+  </label>
+</div>
 <p id="status" role="status">L’analyse se fait sur ton téléphone. Un morceau court (1 à 3 min) avec un seul instrument donne le meilleur résultat.</p>
 <section id="res" hidden>
   <div id="chord"></div>
@@ -50,6 +65,7 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0}
     <option value="0.75">Vitesse 75 %</option>
     <option value="1" selected>Vitesse 100 %</option>
   </select>
+  <details open><summary>Diagnostic MIDI (notes détectées)</summary><pre id="diag"></pre></details>
   <details><summary>Tablature complète</summary><pre id="tab"></pre></details>
 </section>
 <audio id="au" playsinline></audio>
@@ -57,15 +73,16 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0}
 <script>
 const $=id=>document.getElementById(id),au=$("au"),N=["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"],ST=[40,45,50,55,59,64],SR=22050;
 const PRESETS={
-  strict:{onset:.60,frame:.40,amp:.38,minDur:.09,gap:.040},
-  mid:   {onset:.50,frame:.30,amp:.30,minDur:.06,gap:.045},
-  soft:  {onset:.40,frame:.25,amp:.22,minDur:.04,gap:.055}
+  strict:{onset:.58,frame:.38,amp:.36,minDur:.11,strongAmp:.46},
+  mid:   {onset:.46,frame:.28,amp:.26,minDur:.09,strongAmp:.42},
+  soft:  {onset:.36,frame:.22,amp:.18,minDur:.06,strongAmp:.36}
 };
 const CHORDS=[
   ["",[0,4,7]],["m",[0,3,7]],["7",[0,4,7,10]],["m7",[0,3,7,10]],
   ["maj7",[0,4,7,11]],["sus2",[0,2,7]],["sus4",[0,5,7]],["dim",[0,3,6]],["5",[0,7]]
 ];
 let rawF=[],rawO=[],ev=[],idx=-1,A=null,B=null,inst="g",job=0,lib=null,model=null;
+const noteName=p=>N[p%12]+(Math.floor(p/12)-1);
 
 function chord(c,bassPc){
   const tot=c.reduce((a,b)=>a+b,0);
@@ -103,33 +120,55 @@ function finger(ps,prev){
   return best||(ps.length>1?finger(ps.slice(0,-1),prev):{d:{},pos:prev});
 }
 
+function samePitchSet(a,b){
+  if(a.length!==b.length)return false;
+  for(let i=0;i<a.length;i++)if(Math.abs(a[i]-b[i])>1)return false;
+  return true;
+}
+
 function processRaw(){
   if(!lib||!rawF.length)return [];
   const p=PRESETS[$("sens").value]||PRESETS.mid;
+  const gap=+$("quant").value||0.105;
+  const dedup=$("dedup").value==="1";
   const curInst=$("inst").value;
   const lo=curInst==="p"?21:40,hi=curInst==="p"?108:88;
+
   const notes=lib.noteFramesToTime(lib.outputToNotesPoly(rawF,rawO,p.onset,p.frame,8))
-    .filter(n=>n.amplitude>=p.amp&&n.durationSeconds>=p.minDur&&n.pitchMidi>=lo&&n.pitchMidi<=hi)
+    .filter(n=>n.pitchMidi>=lo&&n.pitchMidi<=hi&&(n.durationSeconds>=p.minDur||(n.amplitude>=p.strongAmp&&n.durationSeconds>=0.04))&&n.amplitude>=p.amp)
     .sort((x,y)=>x.startTimeSeconds-y.startTimeSeconds);
 
-  const out=[];
+  const freqMap=new Map();
+  for(const n of notes)freqMap.set(n.pitchMidi,(freqMap.get(n.pitchMidi)||0)+1);
+  const topNotes=[...freqMap.entries()].sort((a,b)=>b[1]-a[1]).slice(0,6)
+    .map(([m,cnt])=>`${noteName(m)} (MIDI ${m}, ×${cnt})`);
+
+  const merged=[];
   for(const n of notes){
-    const last=out[out.length-1];
-    if(last&&n.startTimeSeconds-last.t<p.gap){
+    const last=merged[merged.length-1];
+    if(last&&n.startTimeSeconds-last.t<gap){
       if(!last.n.includes(n.pitchMidi)&&last.n.length<6)last.n.push(n.pitchMidi);
     }else{
-      out.push({t:n.startTimeSeconds,n:[n.pitchMidi]});
+      merged.push({t:n.startTimeSeconds,n:[n.pitchMidi]});
     }
   }
-  for(const o of out){
-    o.n.sort((a,b)=>a-b);
+
+  const out=[];
+  for(const m of merged){
+    m.n.sort((a,b)=>a-b);
+    const prev=out[out.length-1];
+    if(dedup&&prev&&samePitchSet(prev.n,m.n)&&m.t-prev.t<1.4)continue;
     const c=Array(12).fill(0);
     for(const n of notes){
-      const d=Math.min(n.startTimeSeconds+n.durationSeconds,o.t+.75)-Math.max(n.startTimeSeconds,o.t-.15);
+      const d=Math.min(n.startTimeSeconds+n.durationSeconds,m.t+.8)-Math.max(n.startTimeSeconds,m.t-.15);
       if(d>0)c[n.pitchMidi%12]+=d*n.amplitude;
     }
-    o.c=chord(c,o.n[0]%12);
+    out.push({t:m.t,n:m.n,c:chord(c,m.n[0]%12)});
   }
+
+  const curEv=out[Math.max(0,Math.min(idx,out.length-1))];
+  const curMidi=curEv?curEv.n.map(m=>`${noteName(m)} (${m})`).join(", "):"aucune";
+  $("diag").textContent=`Notes brutes fréquentes : ${topNotes.length?topNotes.join(" | "):"aucune"}\nÉvénement courant : ${curMidi}\nNotes retenues avant fusion : ${notes.length}`;
   return out;
 }
 
@@ -146,7 +185,7 @@ async function analyse(buf,id){
 }
 
 function build(){
-  let pos=1;const name=p=>N[p%12]+(Math.floor(p/12)-1);
+  let pos=1;
   for(const e of ev){
     e.n.sort((a,b)=>a-b);
     if(inst==="g"){const r=finger(e.n,pos);pos=r.pos;e.p=r.d}else e.p=e.n;
@@ -157,7 +196,7 @@ function build(){
     const labels=inst==="g"?["e","B","G","D","A","E"]:["MD","MG"];
     const rows=labels.map(l=>l.padEnd(2)+"|");
     for(const e of part){
-      const cells=inst==="g"?[5,4,3,2,1,0].map(s=>String(e.p[s]??"")):[1,0].map(h=>e.n.filter(p=>(p>=60)==!!h).map(name).join("+"));
+      const cells=inst==="g"?[5,4,3,2,1,0].map(s=>String(e.p[s]??"")):[1,0].map(h=>e.n.filter(p=>(p>=60)==!!h).map(noteName).join("+"));
       const c=e.c!==last?e.c:"";last=e.c;
       const w=Math.max(c.length,...cells.map(v=>v.length))+1;
       head+=c.padEnd(w);rows.forEach((_,j)=>rows[j]+=cells[j].padEnd(w,"-"));
@@ -182,6 +221,7 @@ function draw(i){
     h+="</div>";
   }
   $("view").innerHTML=h;
+  if(e)$("diag").textContent=$("diag").textContent.replace(/Événement courant : .*/,`Événement courant : ${e.n.map(m=>`${noteName(m)} (${m})`).join(", ")}`);
 }
 
 function refreshFromCache(){
@@ -190,12 +230,12 @@ function refreshFromCache(){
   ev=processRaw();
   if(!ev.length){
     $("res").hidden=true;
-    $("status").textContent="Aucune note avec ce filtrage. Essaie « Sensible ».";
+    $("status").textContent="Aucune note avec ce filtrage. Essaie « Sensible » ou « Fusion large ».";
     return;
   }
   build();
   $("res").hidden=false;
-  $("status").textContent=`${ev.length} notes ou accords repérés (${$("sens").selectedOptions[0].text}).`;
+  $("status").textContent=`${ev.length} événements repérés (${$("sens").selectedOptions[0].text}, ${$("quant").selectedOptions[0].text}).`;
   draw(Math.max(0,Math.min(idx,ev.length-1)));
 }
 
@@ -222,7 +262,7 @@ $("file").onchange=async()=>{
     au.src=URL.createObjectURL(file);
     au.defaultPlaybackRate=au.playbackRate=+$("speed").value;
     $("seek").max=buf.duration;$("res").hidden=false;
-    $("status").textContent=`${ev.length} notes ou accords repérés (${$("sens").selectedOptions[0].text}).`;
+    $("status").textContent=`${ev.length} événements repérés (${$("sens").selectedOptions[0].text}, ${$("quant").selectedOptions[0].text}).`;
     draw(0);
   }catch(e){
     if(id===job)$("status").textContent="Échec : "+(e.message||"format audio non lu, essaie un MP3.");
@@ -231,6 +271,8 @@ $("file").onchange=async()=>{
 
 $("inst").onchange=refreshFromCache;
 $("sens").onchange=refreshFromCache;
+$("quant").onchange=refreshFromCache;
+$("dedup").onchange=refreshFromCache;
 
 (function tick(){
   if(ev.length&&!$("res").hidden){
