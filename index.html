@@ -48,8 +48,8 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0}
   </label>
   <label>Déduplication
     <select id="dedup" aria-label="Déduplication">
-      <option value="1" selected>Activée (compact)</option>
-      <option value="0">Désactivée (brut)</option>
+      <option value="0" selected>Désactivée (brut)</option>
+      <option value="1">Activée (compact)</option>
     </select>
   </label>
 </div>
@@ -73,9 +73,9 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0}
 <script>
 const $=id=>document.getElementById(id),au=$("au"),N=["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"],ST=[40,45,50,55,59,64],SR=22050;
 const PRESETS={
-  strict:{onset:.58,frame:.38,amp:.36,minDur:.11,strongAmp:.46},
-  mid:   {onset:.46,frame:.28,amp:.26,minDur:.09,strongAmp:.42},
-  soft:  {onset:.36,frame:.22,amp:.18,minDur:.06,strongAmp:.36}
+  strict:{onset:.62,frame:.42,amp:.40,minDur:.14,minEnergy:0.06},
+  mid:   {onset:.52,frame:.34,amp:.32,minDur:.11,minEnergy:0.04},
+  soft:  {onset:.42,frame:.26,amp:.24,minDur:.08,minEnergy:0.025}
 };
 const CHORDS=[
   ["",[0,4,7]],["m",[0,3,7]],["7",[0,4,7,10]],["m7",[0,3,7,10]],
@@ -83,15 +83,16 @@ const CHORDS=[
 ];
 let rawF=[],rawO=[],ev=[],idx=-1,A=null,B=null,inst="g",job=0,lib=null,model=null;
 const noteName=p=>N[p%12]+(Math.floor(p/12)-1);
+const fmtTime=s=>{const m=Math.floor(s/60),r=(s%60).toFixed(1).padStart(4,"0");return `${m}:${r}`};
 
 function chord(c,bassPc){
   const tot=c.reduce((a,b)=>a+b,0);
-  if(!tot||c.filter(v=>v>tot*.08).length<2)return"";
-  let best=.48,name="";
+  if(!tot||c.filter(v=>v>tot*.10).length<2)return"";
+  let best=.50,name="";
   for(let r=0;r<12;r++){
     for(const[q,iv]of CHORDS){
       let s=iv.reduce((a,i)=>a+c[(r+i)%12]/tot,0)-.035*iv.length;
-      if(bassPc===r)s+=.08;
+      if(bassPc===r)s+=.09;
       if(s>best){best=s;name=N[r]+q}
     }
   }
@@ -132,11 +133,23 @@ function processRaw(){
   const gap=+$("quant").value||0.105;
   const dedup=$("dedup").value==="1";
   const curInst=$("inst").value;
-  const lo=curInst==="p"?21:40,hi=curInst==="p"?108:88;
+  const lo=curInst==="p"?21:45,hi=curInst==="p"?108:88;
 
-  const notes=lib.noteFramesToTime(lib.outputToNotesPoly(rawF,rawO,p.onset,p.frame,8))
-    .filter(n=>n.pitchMidi>=lo&&n.pitchMidi<=hi&&(n.durationSeconds>=p.minDur||(n.amplitude>=p.strongAmp&&n.durationSeconds>=0.04))&&n.amplitude>=p.amp)
+  const rawNotes=lib.noteFramesToTime(lib.outputToNotesPoly(rawF,rawO,p.onset,p.frame,8))
+    .filter(n=>n.pitchMidi>=lo&&n.pitchMidi<=hi&&n.amplitude>=p.amp)
     .sort((x,y)=>x.startTimeSeconds-y.startTimeSeconds);
+
+  const energyByPitch=new Map();
+  for(const n of rawNotes){
+    const e=n.amplitude*Math.max(n.durationSeconds,0.05);
+    energyByPitch.set(n.pitchMidi,(energyByPitch.get(n.pitchMidi)||0)+e);
+  }
+  const maxEnergy=Math.max(0.001,...energyByPitch.values());
+
+  const notes=rawNotes.filter(n=>{
+    const rel=(energyByPitch.get(n.pitchMidi)||0)/maxEnergy;
+    return n.durationSeconds>=p.minDur||(n.amplitude>=p.amp+.14&&rel>=p.minEnergy);
+  });
 
   const freqMap=new Map();
   for(const n of notes)freqMap.set(n.pitchMidi,(freqMap.get(n.pitchMidi)||0)+1);
@@ -146,8 +159,8 @@ function processRaw(){
   const merged=[];
   for(const n of notes){
     const last=merged[merged.length-1];
-    if(last&&n.startTimeSeconds-last.t<gap){
-      if(!last.n.includes(n.pitchMidi)&&last.n.length<6)last.n.push(n.pitchMidi);
+    if(last&&Math.abs(n.startTimeSeconds-last.t)<gap){
+      if(!last.n.includes(n.pitchMidi)&&last.n.length<5)last.n.push(n.pitchMidi);
     }else{
       merged.push({t:n.startTimeSeconds,n:[n.pitchMidi]});
     }
@@ -157,17 +170,18 @@ function processRaw(){
   for(const m of merged){
     m.n.sort((a,b)=>a-b);
     const prev=out[out.length-1];
-    if(dedup&&prev&&samePitchSet(prev.n,m.n)&&m.t-prev.t<1.4)continue;
+    if(dedup&&prev&&samePitchSet(prev.n,m.n)&&m.t-prev.t<0.75)continue;
     const c=Array(12).fill(0);
     for(const n of notes){
-      const d=Math.min(n.startTimeSeconds+n.durationSeconds,m.t+.8)-Math.max(n.startTimeSeconds,m.t-.15);
+      const d=Math.min(n.startTimeSeconds+n.durationSeconds,m.t+.65)-Math.max(n.startTimeSeconds,m.t-.12);
       if(d>0)c[n.pitchMidi%12]+=d*n.amplitude;
     }
-    out.push({t:m.t,n:m.n,c:chord(c,m.n[0]%12)});
+    const bassPc=m.n[m.n.length>1?1:0]%12;
+    out.push({t:m.t,n:m.n,c:chord(c,bassPc)});
   }
 
   const curEv=out[Math.max(0,Math.min(idx,out.length-1))];
-  const curMidi=curEv?curEv.n.map(m=>`${noteName(m)} (${m})`).join(", "):"aucune";
+  const curMidi=curEv?`${fmtTime(curEv.t)} — ${curEv.n.map(m=>`${noteName(m)} (${m})`).join(", ")}`:"aucune";
   $("diag").textContent=`Notes brutes fréquentes : ${topNotes.length?topNotes.join(" | "):"aucune"}\nÉvénement courant : ${curMidi}\nNotes retenues avant fusion : ${notes.length}`;
   return out;
 }
@@ -221,7 +235,7 @@ function draw(i){
     h+="</div>";
   }
   $("view").innerHTML=h;
-  if(e)$("diag").textContent=$("diag").textContent.replace(/Événement courant : .*/,`Événement courant : ${e.n.map(m=>`${noteName(m)} (${m})`).join(", ")}`);
+  if(e)$("diag").textContent=$("diag").textContent.replace(/Événement courant : .*/,`Événement courant : ${fmtTime(e.t)} — ${e.n.map(m=>`${noteName(m)} (${m})`).join(", ")}`);
 }
 
 function refreshFromCache(){

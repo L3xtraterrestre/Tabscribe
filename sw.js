@@ -1,4 +1,4 @@
-const C="tabscribe-v3";
+const C="tabscribe-v4";
 self.addEventListener("install",()=>self.skipWaiting());
 self.addEventListener("activate",e=>{
   e.waitUntil(
